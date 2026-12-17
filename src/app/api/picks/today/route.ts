@@ -126,6 +126,8 @@ export async function GET(request: Request) {
     highConfidenceMatches: 0,
     highConfidenceAccuracyPct: 0,
     brierScore: 0,
+    calibrationAlpha: 1,
+    calibratedBrierScore: 0,
   };
 
   const vlrIndex = await fetchVlrTeamFirepower(false);
@@ -161,6 +163,7 @@ export async function GET(request: Request) {
           format: m.format,
           matchTier: m.tier,
           isPlayoffs: m.isPlayoffs,
+          scheduledAt: m.scheduledAt,
           teamAId: m.teamA.externalId,
           teamAName: m.teamA.name,
           teamATag: m.teamA.tag,

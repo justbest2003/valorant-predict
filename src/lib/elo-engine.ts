@@ -24,6 +24,7 @@ export interface TeamRatingProfile {
   bestTier: TournamentTier;
   mapRecords: Record<string, { wins: number; losses: number }>;
   lastRoster: number[];
+  matchTimestamps: number[]; // epoch ms of completed matches
 }
 
 export interface BacktestSummary {
@@ -32,12 +33,15 @@ export interface BacktestSummary {
   highConfidenceMatches: number;
   highConfidenceAccuracyPct: number;
   brierScore: number;
+  calibrationAlpha: number;
+  calibratedBrierScore: number;
 }
 
 export interface HistoricalRatingModel {
   profiles: Map<number, TeamRatingProfile>;
   h2h: Map<string, { id1: number; id2: number; wins1: number; wins2: number }>;
   totalMatchesAnalyzed: number;
+  calibrationAlpha: number;
   backtest: BacktestSummary;
 }
 
@@ -61,6 +65,61 @@ const TIER_RANK: Record<TournamentTier, number> = {
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
+}
+
+/**
+ * Applies Logistic Temperature Calibration to a raw probability:
+ *   calibrated = sigmoid(alpha * logit(p))
+ * Keeps 50% fixed at 50% while eliminating Elo overconfidence/underconfidence.
+ */
+export function applyProbabilityCalibration(
+  rawProb: number,
+  alpha: number
+): number {
+  const p = clamp(rawProb, 0.005, 0.995);
+  const logit = Math.log(p / (1 - p));
+  const scaled = alpha * logit;
+  return clamp(1 / (1 + Math.exp(-scaled)), 0.06, 0.94);
+}
+
+/**
+ * Fits optimal 1D Temperature Scaling parameter `alpha` in [0.45, 1.30]
+ * by minimizing out-of-sample Log Loss on walk-forward historical predictions.
+ */
+function fitTemperatureAlpha(
+  samples: Array<{ rawProb: number; actual: number }>
+): { alpha: number; calibratedBrier: number } {
+  if (samples.length < 20) {
+    return { alpha: 1.0, calibratedBrier: 0 };
+  }
+
+  let bestAlpha = 1.0;
+  let bestLogLoss = Number.POSITIVE_INFINITY;
+
+  for (let a = 0.45; a <= 1.301; a += 0.025) {
+    let loss = 0;
+    for (const s of samples) {
+      const cp = applyProbabilityCalibration(s.rawProb, a);
+      loss +=
+        s.actual === 1 ? -Math.log(cp) : -Math.log(1 - cp);
+    }
+    const avgLoss = loss / samples.length;
+    if (avgLoss < bestLogLoss) {
+      bestLogLoss = avgLoss;
+      bestAlpha = a;
+    }
+  }
+
+  let calBrierSum = 0;
+  for (const s of samples) {
+    const cp = applyProbabilityCalibration(s.rawProb, bestAlpha);
+    calBrierSum += Math.pow(cp - s.actual, 2);
+  }
+
+  return {
+    alpha: Number(bestAlpha.toFixed(2)),
+    calibratedBrier: Number((calBrierSum / samples.length).toFixed(3)),
+  };
 }
 
 function getTierLabel(tier: TournamentTier): string {
@@ -176,6 +235,7 @@ export function buildHistoricalRatingModel(
   let brierSum = 0;
   let highConfCount = 0;
   let highConfCorrect = 0;
+  const calibrationSamples: Array<{ rawProb: number; actual: number }> = [];
 
   function ensureProfile(
     teamId: number,
@@ -201,6 +261,7 @@ export function buildHistoricalRatingModel(
       bestTier: tier,
       mapRecords: {},
       lastRoster: [],
+      matchTimestamps: [],
     };
     profiles.set(teamId, created);
     return created;
@@ -228,6 +289,7 @@ export function buildHistoricalRatingModel(
       const predictedA = expectedA >= 0.5;
       if (predictedA === aWon) evalCorrect += 1;
       brierSum += Math.pow(expectedA - actualA, 2);
+      calibrationSamples.push({ rawProb: expectedA, actual: actualA });
 
       if (Math.abs(expectedA - 0.5) >= 0.1) {
         highConfCount += 1;
@@ -236,7 +298,8 @@ export function buildHistoricalRatingModel(
     }
 
     // Recency-weighted K-factor
-    const ageDays = Math.max(0, (now - new Date(m.endedAt).getTime()) / dayMs);
+    const endedMs = new Date(m.endedAt).getTime();
+    const ageDays = Math.max(0, (now - endedMs) / dayMs);
     let baseK = 22;
     if (ageDays <= 14) baseK = 36;
     else if (ageDays <= 45) baseK = 28;
@@ -255,6 +318,10 @@ export function buildHistoricalRatingModel(
 
     profA.matchesPlayed += 1;
     profB.matchesPlayed += 1;
+    if (Number.isFinite(endedMs)) {
+      profA.matchTimestamps.push(endedMs);
+      profB.matchTimestamps.push(endedMs);
+    }
 
     if (m.rosterA.length >= 4) profA.lastRoster = m.rosterA;
     if (m.rosterB.length >= 4) profB.lastRoster = m.rosterB;
@@ -299,10 +366,16 @@ export function buildHistoricalRatingModel(
     h2h.set(key, rec);
   }
 
+  const rawBrier =
+    evalCount > 0 ? Number((brierSum / evalCount).toFixed(3)) : 0;
+  const { alpha: calibrationAlpha, calibratedBrier } =
+    fitTemperatureAlpha(calibrationSamples);
+
   return {
     profiles,
     h2h,
     totalMatchesAnalyzed: chronological.length,
+    calibrationAlpha,
     backtest: {
       evaluatedMatches: evalCount,
       overallAccuracyPct:
@@ -312,8 +385,9 @@ export function buildHistoricalRatingModel(
         highConfCount > 0
           ? Number(((highConfCorrect / highConfCount) * 100).toFixed(1))
           : 0,
-      brierScore:
-        evalCount > 0 ? Number((brierSum / evalCount).toFixed(3)) : 0,
+      brierScore: rawBrier,
+      calibrationAlpha,
+      calibratedBrierScore: calibratedBrier || rawBrier,
     },
   };
 }
@@ -340,6 +414,7 @@ export function predictMultiFactorMatchup(params: {
   format: SeriesFormat;
   matchTier: TournamentTier;
   isPlayoffs: boolean;
+  scheduledAt?: string;
   teamAId: number;
   teamAName: string;
   teamATag: string;
@@ -392,6 +467,66 @@ export function predictMultiFactorMatchup(params: {
     eloB = 0.75 * eloB + 0.25 * TIER_BASE_ELO[profB?.bestTier ?? params.matchTier];
     warnings.push(`⚠️ ${params.teamBTag} เปลี่ยนผู้เล่น ${changesB} คนจากชุดเดิม`);
   }
+
+  // 2b. Rest / Fatigue & Off-Season Rust Signal (0 API calls)
+  const refTimeMs = params.scheduledAt
+    ? new Date(params.scheduledAt).getTime()
+    : Date.now();
+  const safeRefMs = Number.isFinite(refTimeMs) ? refTimeMs : Date.now();
+  const hourMs = 60 * 60 * 1000;
+  const dayMs = 24 * hourMs;
+
+  function assessScheduleCondition(
+    prof: TeamRatingProfile | undefined,
+    tag: string
+  ): { fatigueAdj: number; isRusted: boolean; note: string | null } {
+    if (!prof || prof.matchTimestamps.length === 0) {
+      return { fatigueAdj: 0, isRusted: false, note: null };
+    }
+    const prior = prof.matchTimestamps.filter((ts) => ts <= safeRefMs);
+    if (prior.length === 0) {
+      return { fatigueAdj: 0, isRusted: false, note: null };
+    }
+
+    const lastTs = prior[prior.length - 1];
+    const hoursSinceLast = Math.max(0, (safeRefMs - lastTs) / hourMs);
+    const daysSinceLast = hoursSinceLast / 24;
+    const recent20hCount = prior.filter(
+      (ts) => safeRefMs - ts <= 20 * hourMs
+    ).length;
+
+    if (recent20hCount >= 2) {
+      warnings.push(
+        `😮‍💨 ${tag} แข่งติดกัน ${recent20hCount} แมตช์ใน 20 ชม. (อาจล้า)`
+      );
+      return { fatigueAdj: -0.025, isRusted: false, note: null };
+    }
+    if (hoursSinceLast <= 10) {
+      return {
+        fatigueAdj: -0.012,
+        isRusted: false,
+        note: `⏱️ ${tag} เพิ่งแข่งจบไม่ถึง 10 ชม.`,
+      };
+    }
+    if (daysSinceLast >= 45) {
+      warnings.push(
+        `🕸️ ${tag} ห่างสนามมา ${Math.round(daysSinceLast)} วัน (อาจสนิมเกาะ)`
+      );
+      return { fatigueAdj: -0.015, isRusted: true, note: null };
+    }
+    return { fatigueAdj: 0, isRusted: false, note: null };
+  }
+
+  const condA = assessScheduleCondition(profA, params.teamATag);
+  const condB = assessScheduleCondition(profB, params.teamBTag);
+
+  if (condA.isRusted) {
+    eloA = 0.88 * eloA + 0.12 * TIER_BASE_ELO[profA?.bestTier ?? params.matchTier];
+  }
+  if (condB.isRusted) {
+    eloB = 0.88 * eloB + 0.12 * TIER_BASE_ELO[profB?.bestTier ?? params.matchTier];
+  }
+  const scheduleAdj = clamp(condA.fatigueAdj - condB.fatigueAdj, -0.03, 0.03);
 
   // 3. Post-Veto Exact Series DP OR Pre-Veto Elo + Expected Map Pool Edge
   const requiredMaps = getRequiredMapsCount(params.format);
@@ -499,10 +634,16 @@ export function predictMultiFactorMatchup(params: {
     firepowerAdj = clamp(fpDiff * 0.35, -0.055, 0.055);
   }
 
-  const winProbA = clamp(
-    baseProbA + h2hAdjustment + momentumAdj + firepowerAdj,
-    0.08,
-    0.92
+  const rawCombinedProbA = clamp(
+    baseProbA + h2hAdjustment + momentumAdj + firepowerAdj + scheduleAdj,
+    0.06,
+    0.94
+  );
+
+  // 5c. Auto-Calibration via Walk-Forward Temperature Scaling
+  const winProbA = applyProbabilityCalibration(
+    rawCombinedProbA,
+    params.model.calibrationAlpha
   );
   const winProbB = 1 - winProbA;
 
@@ -587,6 +728,8 @@ export function predictMultiFactorMatchup(params: {
       `🔥 VLR Firepower: ${params.teamATag} (R ${fpA.avgRating} · ACS ${fpA.avgAcs}) vs ${params.teamBTag} (R ${fpB.avgRating} · ACS ${fpB.avgAcs})`
     );
   }
+  if (condA.note) factors.push(condA.note);
+  if (condB.note) factors.push(condB.note);
 
   const formA = last5A.length > 0 ? `5 นัดล่าสุด ${w5A}W-${l5A}L` : null;
   const formB = last5B.length > 0 ? `5 นัดล่าสุด ${w5B}W-${l5B}L` : null;

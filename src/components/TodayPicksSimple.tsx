@@ -166,6 +166,14 @@ export function TodayPicksSimple() {
                 แมตช์)
               </span>
             )}
+            {bt && bt.evaluatedMatches >= 20 && (
+              <span
+                title={`Brier Score: ${bt.brierScore} → ${bt.calibratedBrierScore} (Calibrated)`}
+                className="badge badge-sm bg-amber-500/15 border-amber-500/40 text-amber-300 font-mono"
+              >
+                🎯 Auto-Calibrated (α={bt.calibrationAlpha.toFixed(2)})
+              </span>
+            )}
           </div>
         </div>
 
