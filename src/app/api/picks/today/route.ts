@@ -22,6 +22,38 @@ import {
   lookupVlrTeamFirepower,
 } from "@/lib/providers/vlr";
 
+export interface PredictionLogDTO {
+  id: string;
+  externalMatchId: number;
+  tournament: string;
+  format: string;
+  scheduledAt: string;
+  teamAName: string;
+  teamATag: string;
+  teamBName: string;
+  teamBTag: string;
+  predictedSide: "A" | "B";
+  predictedTeamName: string;
+  predictedTeamTag: string;
+  predictedProb: number;
+  confidence: string;
+  status: "PENDING" | "CORRECT" | "WRONG";
+  winnerTeamName: string | null;
+  scoreSummary: string | null;
+}
+
+export interface TrackRecordDTO {
+  summary: {
+    total: number;
+    pending: number;
+    settled: number;
+    correct: number;
+    wrong: number;
+    accuracyPct: number;
+  };
+  logs: PredictionLogDTO[];
+}
+
 export interface TodayPickDTO {
   id: string;
   source: "LIVE_API" | "DATABASE";
@@ -132,6 +164,8 @@ export async function GET(request: Request) {
 
   const vlrIndex = await fetchVlrTeamFirepower(false);
   vlrPlayersTracked = vlrIndex.totalPlayers;
+  const mergedPastMap = new Map<number, PandaScorePastMatch>();
+  for (const m of storedPastMatches) mergedPastMap.set(m.id, m);
 
   if (isPandaScoreConfigured()) {
     try {
@@ -141,17 +175,34 @@ export async function GET(request: Request) {
       ]);
 
       // Merge Neon persistent history + fresh PandaScore past matches (deduplicated)
-      const mergedMap = new Map<number, PandaScorePastMatch>();
-      for (const m of storedPastMatches) mergedMap.set(m.id, m);
-      for (const m of freshPastHistory) mergedMap.set(m.id, m);
+      for (const m of freshPastHistory) mergedPastMap.set(m.id, m);
 
       const ratingModel = buildHistoricalRatingModel(
-        Array.from(mergedMap.values())
+        Array.from(mergedPastMap.values())
       );
       historicalSampleSize = ratingModel.totalMatchesAnalyzed;
       backtest = ratingModel.backtest;
       sourceLabel = "PANDASCORE";
       fetchedAt = psResult.fetchedAt;
+
+      const logsToInsert: Array<{
+        externalMatchId: number;
+        tournament: string;
+        format: string;
+        scheduledAt: Date;
+        teamAExternalId: number;
+        teamAName: string;
+        teamATag: string;
+        teamBExternalId: number;
+        teamBName: string;
+        teamBTag: string;
+        predictedSide: string;
+        predictedTeamId: number;
+        predictedTeamName: string;
+        predictedTeamTag: string;
+        predictedProb: number;
+        confidence: string;
+      }> = [];
 
       for (const m of psResult.matches) {
         if (m.status !== "LIVE" && m.status !== "UPCOMING") continue;
@@ -194,6 +245,32 @@ export async function GET(request: Request) {
           ),
         });
 
+        // Auto-log every recommended side (skipDuplicates preserves original pre-match pick)
+        if (
+          prediction.recommendedSide === "A" ||
+          prediction.recommendedSide === "B"
+        ) {
+          const isA = prediction.recommendedSide === "A";
+          logsToInsert.push({
+            externalMatchId: m.externalId,
+            tournament: m.tournament,
+            format: m.format,
+            scheduledAt: new Date(m.scheduledAt),
+            teamAExternalId: m.teamA.externalId,
+            teamAName: m.teamA.name,
+            teamATag: m.teamA.tag,
+            teamBExternalId: m.teamB.externalId,
+            teamBName: m.teamB.name,
+            teamBTag: m.teamB.tag,
+            predictedSide: prediction.recommendedSide,
+            predictedTeamId: isA ? m.teamA.externalId : m.teamB.externalId,
+            predictedTeamName: isA ? m.teamA.name : m.teamB.name,
+            predictedTeamTag: isA ? m.teamA.tag : m.teamB.tag,
+            predictedProb: isA ? prediction.winProbA : prediction.winProbB,
+            confidence: prediction.confidence,
+          });
+        }
+
         picks.push({
           id: `ps-${m.externalId}`,
           source: "LIVE_API",
@@ -234,6 +311,12 @@ export async function GET(request: Request) {
           formA: prediction.formA,
           formB: prediction.formB,
         });
+      }
+
+      if (logsToInsert.length > 0) {
+        await prisma.predictionLog
+          .createMany({ data: logsToInsert, skipDuplicates: true })
+          .catch(() => {});
       }
     } catch {
       // Fallback to DB matches below
@@ -314,6 +397,115 @@ export async function GET(request: Request) {
     }
   }
 
+  // Auto-settle any PENDING PredictionLogs using already-fetched past matches (0 extra API calls)
+  let trackRecord: TrackRecordDTO = {
+    summary: {
+      total: 0,
+      pending: 0,
+      settled: 0,
+      correct: 0,
+      wrong: 0,
+      accuracyPct: 0,
+    },
+    logs: [],
+  };
+
+  try {
+    const pendingLogs = await prisma.predictionLog.findMany({
+      where: { status: "PENDING" },
+    });
+
+    for (const log of pendingLogs) {
+      const finished = mergedPastMap.get(log.externalMatchId);
+      if (!finished || !finished.winnerId) continue;
+
+      const isCorrect = finished.winnerId === log.predictedTeamId;
+      const winnerName =
+        finished.winnerId === finished.teamAId
+          ? finished.teamAName
+          : finished.teamBName;
+      const scoreSummary =
+        finished.scoreA > 0 || finished.scoreB > 0
+          ? `${finished.scoreA}-${finished.scoreB}`
+          : null;
+
+      await prisma.predictionLog.update({
+        where: { id: log.id },
+        data: {
+          status: isCorrect ? "CORRECT" : "WRONG",
+          winnerTeamName: winnerName,
+          scoreSummary,
+          settledAt: new Date(finished.endedAt),
+        },
+      });
+    }
+
+    const allLogs = await prisma.predictionLog.findMany({
+      orderBy: { scheduledAt: "desc" },
+      take: 50,
+    });
+
+    // Match top cards order: PENDING soonest-first (ASC), then settled most-recent-first (DESC)
+    const sortedLogs = [...allLogs].sort((a, b) => {
+      const aPending = a.status === "PENDING";
+      const bPending = b.status === "PENDING";
+      if (aPending && !bPending) return -1;
+      if (!aPending && bPending) return 1;
+      if (aPending && bPending) {
+        return a.scheduledAt.getTime() - b.scheduledAt.getTime();
+      }
+      return b.scheduledAt.getTime() - a.scheduledAt.getTime();
+    });
+
+    let correct = 0;
+    let wrong = 0;
+    let pending = 0;
+    for (const l of allLogs) {
+      if (l.status === "CORRECT") correct += 1;
+      else if (l.status === "WRONG") wrong += 1;
+      else pending += 1;
+    }
+    const settled = correct + wrong;
+
+    trackRecord = {
+      summary: {
+        total: allLogs.length,
+        pending,
+        settled,
+        correct,
+        wrong,
+        accuracyPct:
+          settled > 0 ? Number(((correct / settled) * 100).toFixed(1)) : 0,
+      },
+      logs: sortedLogs.slice(0, 20).map((l) => ({
+        id: l.id,
+        externalMatchId: l.externalMatchId,
+        tournament: l.tournament,
+        format: l.format,
+        scheduledAt: l.scheduledAt.toISOString(),
+        teamAName: l.teamAName,
+        teamATag: l.teamATag,
+        teamBName: l.teamBName,
+        teamBTag: l.teamBTag,
+        predictedSide: l.predictedSide === "B" ? "B" : "A",
+        predictedTeamName: l.predictedTeamName,
+        predictedTeamTag: l.predictedTeamTag,
+        predictedProb: l.predictedProb,
+        confidence: l.confidence,
+        status:
+          l.status === "CORRECT"
+            ? "CORRECT"
+            : l.status === "WRONG"
+              ? "WRONG"
+              : "PENDING",
+        winnerTeamName: l.winnerTeamName,
+        scoreSummary: l.scoreSummary,
+      })),
+    };
+  } catch {
+    // Graceful fallback if PredictionLog table isn't loaded yet before dev restart
+  }
+
   return NextResponse.json({
     source: sourceLabel,
     fetchedAt,
@@ -321,6 +513,7 @@ export async function GET(request: Request) {
     storedHistoryCount: storedHistoricalRows.length,
     vlrPlayersTracked,
     backtest,
+    trackRecord,
     oddsPapiEnabled: isOddsPapiConfigured(),
     picks,
   });

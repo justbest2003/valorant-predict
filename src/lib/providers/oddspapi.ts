@@ -365,11 +365,27 @@ export async function fetchOddsForMatchOnDemand(params: {
   });
   apiCallsUsed += 1;
 
+  const EXCLUDED_BOOKS = ["polymarket", "kalshi"];
+  const PRIORITY_BOOKS = [
+    "ggbet",
+    "gg.bet",
+    "pinnacle",
+    "bet365",
+    "thunderpick",
+    "1xbet",
+    "betway",
+    "unibet",
+    "parimatch",
+  ];
+
   const bookmakers: BookmakerLine[] = [];
   for (const [slug, bookEntry] of Object.entries(
     oddsData.bookmakerOdds ?? {}
   )) {
     if (bookEntry.bookmakerIsActive === false) continue;
+    const lowerSlug = slug.toLowerCase();
+    if (EXCLUDED_BOOKS.some((ex) => lowerSlug.includes(ex))) continue;
+
     const line = extractTwoWayMoneyline(bookEntry);
     if (line) {
       bookmakers.push({
@@ -380,6 +396,19 @@ export async function fetchOddsForMatchOnDemand(params: {
       });
     }
   }
+
+  // Sort so preferred esports bookmakers (GG.bet, Pinnacle, Bet365, etc.) appear first
+  bookmakers.sort((a, b) => {
+    const idxA = PRIORITY_BOOKS.findIndex((p) =>
+      a.bookmaker.toLowerCase().includes(p)
+    );
+    const idxB = PRIORITY_BOOKS.findIndex((p) =>
+      b.bookmaker.toLowerCase().includes(p)
+    );
+    const rankA = idxA === -1 ? 999 : idxA;
+    const rankB = idxB === -1 ? 999 : idxB;
+    return rankA - rankB;
+  });
 
   let bestOddsA: { price: number; bookmaker: string } | null = null;
   let bestOddsB: { price: number; bookmaker: string } | null = null;

@@ -1,7 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { TodayPickDTO } from "@/app/api/picks/today/route";
+import type {
+  TodayPickDTO,
+  TrackRecordDTO,
+} from "@/app/api/picks/today/route";
 import type { BacktestSummary } from "@/lib/elo-engine";
 import {
   calculateEvPercent,
@@ -15,6 +18,7 @@ interface TodayPicksResponse {
   storedHistoryCount: number;
   vlrPlayersTracked?: number;
   backtest: BacktestSummary;
+  trackRecord?: TrackRecordDTO;
   oddsPapiEnabled: boolean;
   picks: TodayPickDTO[];
 }
@@ -29,6 +33,11 @@ interface CheckedOddsState {
     oddsTeamA: number;
     oddsTeamB: number;
   } | null;
+  bookmakers?: Array<{
+    bookmaker: string;
+    oddsTeamA: number;
+    oddsTeamB: number;
+  }>;
   cached?: boolean;
   apiCallsUsed?: number;
 }
@@ -480,7 +489,7 @@ export function TodayPicksSimple() {
                                 ? "badge-success text-slate-950"
                                 : pick.confidence === "ปานกลาง"
                                   ? "badge-warning text-slate-950"
-                                  : "badge-ghost text-slate-300"
+                                  : "badge-error text-white"
                             }`}
                           >
                             ความมั่นใจ: {pick.confidence}
@@ -493,47 +502,79 @@ export function TodayPicksSimple() {
 
                       {/* Optional 1-Click Pinnacle No-Vig +EV Check */}
                       {data.oddsPapiEnabled && (
-                        <div className="pt-2 border-t border-slate-700/50 flex flex-wrap items-center justify-between gap-2">
-                          {evVerdict ? (
-                            <div
-                              className={`text-xs font-semibold ${
-                                evVerdict.isTrap
-                                  ? "text-rose-300"
+                        <div className="pt-2 border-t border-slate-700/50 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            {evVerdict ? (
+                              <div
+                                className={`text-xs font-semibold ${
+                                  evVerdict.isTrap
+                                    ? "text-rose-300"
+                                    : evVerdict.isPlusEv
+                                      ? "text-emerald-300"
+                                      : "text-rose-300"
+                                }`}
+                              >
+                                {evVerdict.isTrap
+                                  ? `🚨 ตลาดให้โอกาสชนะแค่ ${evVerdict.marketProbPct}% (ต่างจากโมเดลมาก — อาจมีตัวจริงไม่ลง) ราคา ${evVerdict.price.toFixed(2)} แนะนำข้าม!`
                                   : evVerdict.isPlusEv
-                                    ? "text-emerald-300"
-                                    : "text-rose-300"
-                              }`}
-                            >
-                              {evVerdict.isTrap
-                                ? `🚨 ตลาดให้โอกาสชนะแค่ ${evVerdict.marketProbPct}% (ต่างจากโมเดลมาก — อาจมีตัวจริงไม่ลง) ราคา ${evVerdict.price.toFixed(2)} แนะนำข้าม!`
-                                : evVerdict.isPlusEv
-                                  ? `✅ ยืนยัน +EV (+${evVerdict.evPct.toFixed(1)}%) — คุ้มเล่นจริง @ ${evVerdict.price.toFixed(2)} (${evVerdict.bookmaker})`
-                                  : `⚠️ ทีมนี้น่าชนะ แต่ราคาแพงเกิน (-EV ${evVerdict.evPct.toFixed(1)}% @ ${evVerdict.price.toFixed(2)}) — แนะนำข้าม!`}
-                            </div>
-                          ) : liveOdds && !liveOdds.found ? (
-                            <span className="text-xs text-amber-300">
-                              {liveOdds.message ?? "ยังไม่พบราคาเปิดใน OddsPapi"}
-                            </span>
-                          ) : (
-                            <span className="text-[11px] text-slate-400">
-                              กดเช็กราคาจริง + ดักกับดัก Pinnacle (1 req)
-                            </span>
-                          )}
-
-                          <button
-                            type="button"
-                            disabled={checkingId === pick.id}
-                            onClick={() => void handleCheckLiveEv(pick)}
-                            className="btn btn-xs btn-outline border-amber-400/50 text-amber-300 hover:bg-amber-500/10"
-                          >
-                            {checkingId === pick.id ? (
-                              <span className="loading loading-spinner loading-xs" />
-                            ) : liveOdds ? (
-                              "↻ เช็กราคาใหม่"
+                                    ? `✅ ยืนยัน +EV (+${evVerdict.evPct.toFixed(1)}%) — คุ้มเล่นจริง @ ${evVerdict.price.toFixed(2)} (${evVerdict.bookmaker})`
+                                    : `⚠️ ทีมนี้น่าชนะ แต่ราคาแพงเกิน (-EV ${evVerdict.evPct.toFixed(1)}% @ ${evVerdict.price.toFixed(2)} · ${evVerdict.bookmaker}) — แนะนำข้าม!`}
+                              </div>
+                            ) : liveOdds && !liveOdds.found ? (
+                              <span className="text-xs text-amber-300">
+                                {liveOdds.message ?? "ยังไม่พบราคาเปิดใน OddsPapi"}
+                              </span>
+                            ) : liveOdds?.found &&
+                              (liveOdds.bookmakers?.length ?? 0) === 0 ? (
+                              <span className="text-xs text-amber-300">
+                                ยังไม่มีราคาจากเจ้ามือ Esports หลัก (GG.bet / Pinnacle / Bet365) เปิดสำหรับคู่นี้
+                              </span>
                             ) : (
-                              "⚡ เช็กราคาจริง (+EV)"
+                              <span className="text-[11px] text-slate-400">
+                                กดเช็กราคาจาก GG.bet / Pinnacle / Bet365 (1 req)
+                              </span>
                             )}
-                          </button>
+
+                            <button
+                              type="button"
+                              disabled={checkingId === pick.id}
+                              onClick={() => void handleCheckLiveEv(pick)}
+                              className="btn btn-xs btn-outline border-amber-400/50 text-amber-300 hover:bg-amber-500/10"
+                            >
+                              {checkingId === pick.id ? (
+                                <span className="loading loading-spinner loading-xs" />
+                              ) : liveOdds ? (
+                                "↻ เช็กราคาใหม่"
+                              ) : (
+                                "⚡ เช็กราคาจริง (+EV)"
+                              )}
+                            </button>
+                          </div>
+
+                          {/* Bookmaker Price Comparison Chips (0 extra API calls) */}
+                          {liveOdds?.bookmakers &&
+                            liveOdds.bookmakers.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 text-[11px] font-mono">
+                                {liveOdds.bookmakers.slice(0, 5).map((b) => (
+                                  <span
+                                    key={b.bookmaker}
+                                    className={`badge badge-xs ${
+                                      b.bookmaker
+                                        .toLowerCase()
+                                        .includes("ggbet") ||
+                                      b.bookmaker
+                                        .toLowerCase()
+                                        .includes("pinnacle")
+                                        ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-200"
+                                        : "bg-slate-900 border-slate-700 text-slate-300"
+                                    }`}
+                                  >
+                                    {b.bookmaker}: {b.oddsTeamA.toFixed(2)} /{" "}
+                                    {b.oddsTeamB.toFixed(2)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                         </div>
                       )}
                     </div>
@@ -557,6 +598,98 @@ export function TodayPicksSimple() {
             );
           })}
         </div>
+      )}
+      {/* System Prediction Track Record (Auto-Logged & Auto-Settled) */}
+      {data?.trackRecord && data.trackRecord.logs.length > 0 && (
+        <section className="card bg-base-200/85 border border-slate-800 shadow-xl">
+          <div className="card-body p-4 sm:p-5 gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-100">
+                  📜 สถิติผลงานฟันธงของระบบ (จดและตรวจผลอัตโนมัติ)
+                </h3>
+                <p className="text-xs text-slate-400">
+                  บันทึกทุกคู่ที่ระบบแนะนำไว้ก่อนแข่ง และตรวจผลจริงให้อัตโนมัติหลังแข่งจบ
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                {data.trackRecord.summary.settled > 0 && (
+                  <span className="badge badge-md bg-emerald-500/20 border-emerald-500/50 text-emerald-300 font-bold">
+                    ถูก {data.trackRecord.summary.correct} /{" "}
+                    {data.trackRecord.summary.settled} คู่ (
+                    {data.trackRecord.summary.accuracyPct}%)
+                  </span>
+                )}
+                {data.trackRecord.summary.pending > 0 && (
+                  <span className="badge badge-md badge-ghost text-slate-300">
+                    รอผล {data.trackRecord.summary.pending} คู่
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-base-300/50 overflow-hidden">
+              {data.trackRecord.logs.map((log) => (
+                <div
+                  key={log.id}
+                  className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm hover:bg-slate-900/50"
+                >
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="font-bold text-slate-100">
+                      {log.teamAName}{" "}
+                      <span className="text-slate-500 font-mono text-xs">
+                        VS
+                      </span>{" "}
+                      {log.teamBName}
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-cyan-300 font-semibold">
+                      เลือก {log.predictedTeamName}{" "}
+                      <span className="font-mono text-xs text-slate-400">
+                        ({(log.predictedProb * 100).toFixed(0)}%)
+                      </span>
+                    </span>
+                    <span
+                      className={`badge badge-xs font-semibold ${
+                        log.confidence === "สูง"
+                          ? "badge-success text-slate-950"
+                          : log.confidence === "ปานกลาง"
+                            ? "badge-warning text-slate-950"
+                            : "badge-error text-white"
+                      }`}
+                    >
+                      ความมั่นใจ: {log.confidence}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {log.scoreSummary && (
+                      <span className="font-mono text-xs text-slate-400">
+                        ({log.scoreSummary})
+                      </span>
+                    )}
+                    {log.status === "CORRECT" && (
+                      <span className="badge badge-sm badge-success text-slate-950 font-bold">
+                        ✅ ระบบถูก
+                      </span>
+                    )}
+                    {log.status === "WRONG" && (
+                      <span className="badge badge-sm badge-error text-white font-bold">
+                        ❌ ระบบผิด
+                      </span>
+                    )}
+                    {log.status === "PENDING" && (
+                      <span className="badge badge-sm bg-slate-800 border-slate-700 text-amber-300">
+                        ⏳ รอผลแข่ง
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
       )}
     </div>
   );

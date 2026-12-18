@@ -130,3 +130,31 @@ model HistoricalMatch {
   @@index([teamAExternalId])
   @@index([teamBExternalId])
 }
+
+model PredictionLog {
+  id                String    @id @default(cuid())
+  externalMatchId   Int       @unique
+  tournament        String
+  format            String    @default("BO3")
+  scheduledAt       DateTime
+  teamAExternalId   Int
+  teamAName         String
+  teamATag          String
+  teamBExternalId   Int
+  teamBName         String
+  teamBTag          String
+  predictedSide     String    // "A" or "B"
+  predictedTeamId   Int
+  predictedTeamName String
+  predictedTeamTag  String
+  predictedProb     Float
+  confidence        String
+  status            String    @default("PENDING") // PENDING, CORRECT, WRONG
+  winnerTeamName    String?
+  scoreSummary      String?
+  settledAt         DateTime?
+  createdAt         DateTime  @default(now())
+
+  @@index([status])
+  @@index([scheduledAt])
+}
